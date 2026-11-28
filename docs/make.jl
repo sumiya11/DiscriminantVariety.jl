@@ -8,7 +8,8 @@ Manual = "Manual" => [
     "Computation over QQ" => "modular.md",
 ]
 PublicAPI = "Public API" => "api.md"
-Reference = "Reference" => [PublicAPI]
+Internals = "Internals" => "internals.md"
+Reference = "Reference" => [PublicAPI, Internals]
 
 PAGES = [
     About,
