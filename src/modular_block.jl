@@ -23,14 +23,13 @@
 #   3. Reduced Groebner basis of each kept ideal, a small ideal in the parameters
 #      (learn, trace 2).
 #   4. For further primes: apply trace 1, keep, apply trace 2. The coefficients of
-#      the kept part only are lifted to QQ (CRT + rational reconstruction), until
-#      a new prime confirms the result.
+#      the kept part only are lifted to QQ by RationalReconstruction (CRT, MQRR),
+#      each new coefficient and the settled ones confirmed by a witness prime.
 #
 # Only the documented low-level interface of Groebner.jl is used (exponent vectors
 # and coefficients modulo p): groebner_learn, groebner_apply!, Groebner.PolyRing.
 
 const _G = Groebner
-const _NZ = Nemo.ZZ
 
 # The input in the format of the low-level interface of Groebner.jl: exponent
 # vectors in the variables (vars..., params..., h), homogenized, and the
@@ -205,17 +204,23 @@ function lift_kept_part(S::HomogenizedBlockSystem, mode; zerodim_check = false, 
     end
     isempty(todo) && return true, ideals
     # trace 2: reduced basis of each kept ideal
-    tr2, sup, acc = Dict{Int, Any}(), Dict{Int, Any}(), Dict{Int, Vector{Vector{Nemo.ZZRingElem}}}()
+    tr2, sup, imgs = Dict{Int, Any}(), Dict{Int, Any}(), Dict{Int, Vector{Any}}()
     for k in todo
         tr2[k], sup[k], c = groebner_learn(param_ring(S, p), K[k][1], [UInt64.(x) for x in K[k][2]])
-        acc[k] = [_NZ.(x) for x in c]
+        imgs[k] = Any[c]
     end
-    modulus = _NZ(p)
-    candidate = nothing
-    nprimes, nused = 1, 1
+    # the images modulo the primes `used`; each new prime is the witness of a reconstruction
+    # modulo the previous ones, then joins them
+    used = UInt64[p]
+    qq = Dict(k => [Vector{Rational{BigInt}}(undef, length(v)) for v in imgs[k][1]] for k in todo)
+    zz = Dict(k => [[BigInt() for _ in v] for v in imgs[k][1]] for k in todo)
+    idx = Dict(k => [length(v) for v in imgs[k][1]] for k in todo)
+    ch = Dict(k => RationalReconstruction.Chains(length(imgs[k][1])) for k in todo)
+    nprimes = 1
     while nprimes < maxprimes
         primes_batch = [next_good_prime!(primes, S) for _ in 1:batch]
         nprimes += batch
+        good = Tuple{UInt64, Dict{Int, Any}}[]
         for (p, c1) in apply_trace1(tr1, S, primes_batch)
             Kp = kept_part(mode, S, gbm, c1)
             cur = Dict{Int, Any}()
@@ -225,44 +230,36 @@ function lift_kept_part(S::HomogenizedBlockSystem, mode; zerodim_check = false, 
                 cur[k] = c2
             end
             length(cur) == length(todo) || continue
-            # the candidate is accepted when this new prime confirms it
-            if candidate !== nothing && all(k -> agrees(candidate[k], cur[k], p), todo)
-                verbose && println("lifted with $nused primes, checked with one more ($nprimes primes computed)")
+            push!(good, (UInt64(p), cur))
+        end
+        for (p, w) in good
+            done = true
+            for k in todo
+                reopen!(qq[k], idx[k], ch[k], w[k], p)
+                done &= RationalReconstruction.crt_and_ratrec!(qq[k], zz[k], imgs[k], used, idx[k], ch[k],
+                            (i, j, c) -> RationalReconstruction.fits(c, w[k][i][j], p))
+            end
+            if done
+                verbose && println("lifted with $(length(used)) primes, checked with one more ($nprimes primes computed)")
                 for k in todo
-                    ideals[k] = (sup[k], candidate[k])
+                    ideals[k] = (sup[k], qq[k])
                 end
                 return true, ideals
             end
-            for k in todo, i in eachindex(acc[k]), j in eachindex(acc[k][i])
-                acc[k][i][j] = Nemo.crt(acc[k][i][j], modulus, _NZ(cur[k][i][j]), _NZ(p))
-            end
-            modulus *= p
-            nused += 1
-            candidate = reconstruct_all(acc, todo, modulus)
+            push!(used, p)
+            foreach(k -> push!(imgs[k], w[k]), todo)
         end
     end
     error("the multi-modular lifting did not converge with $maxprimes primes")
 end
 
-function reconstruct_all(acc, todo, modulus)
-    bound = isqrt(div(modulus, 2) - 1)
-    out = Dict{Int, Vector{Vector{Rational{BigInt}}}}()
-    for k in todo
-        out[k] = Vector{Vector{Rational{BigInt}}}(undef, length(acc[k]))
-        for i in eachindex(acc[k])
-            out[k][i] = Vector{Rational{BigInt}}(undef, length(acc[k][i]))
-            for j in eachindex(acc[k][i])
-                ok, q = Nemo.reconstruct(acc[k][i][j], modulus, bound, bound)
-                ok || return nothing
-                out[k][i][j] = Rational{BigInt}(BigInt(numerator(q)), BigInt(denominator(q)))
-            end
-        end
+# A polynomial whose settled coefficients disagree with the witness p is reopened.
+function reopen!(qq, idx, ch, w, p)
+    for i in eachindex(qq)
+        n = length(qq[i])
+        all(j -> RationalReconstruction.fits(qq[i][j], w[i][j], p), RationalReconstruction.settled(ch, idx, i, n)) ||
+            RationalReconstruction.reopen!(ch, idx, i, n)
     end
-    out
-end
-
-agrees(cand, cur, p) = all(zip(cand, cur)) do (q, c)
-    all(j -> mod(numerator(q[j]) * invmod(denominator(q[j]), p), p) == c[j], eachindex(q))
 end
 
 # Polynomials of `R` in the variables `params` from exponent vectors in `params`.

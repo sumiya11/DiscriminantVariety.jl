@@ -9,6 +9,7 @@ module DiscriminantVariety
 import AbstractAlgebra
 using Groebner, Nemo
 
+include("ratrec.jl")
 include("modular_block.jl")
 
 # Over QQ: multi-modular computation lifting only the elimination ideal (see
