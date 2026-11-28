@@ -26,7 +26,8 @@ const G = Base.GMP.MPZ
 The state of the reconstruction of `n` vectors: per vector, the lcm of the
 denominators found so far (its chain), whether its last coefficient found from
 the top (from the bottom) was scaled by the denominator of its neighbour, and
-`lo`, the first coefficient still open from the bottom.
+`lo`, the first coefficient still open from the bottom, how many coefficients each
+side has given, and the bits of the modulus at the last failure from the bottom.
 """
 struct Chains
     dens::Vector{BigInt}
@@ -34,8 +35,12 @@ struct Chains
     need::Vector{Int}
     below::BitVector
     lo::Vector{Int}
+    ntop::Vector{Int}
+    nbot::Vector{Int}
+    failbot::Vector{Int}
 end
-Chains(n::Integer) = Chains(ones(BigInt, n), falses(n), zeros(Int, n), falses(n), ones(Int, n))
+Chains(n::Integer) = Chains(ones(BigInt, n), falses(n), zeros(Int, n), falses(n), ones(Int, n),
+                            zeros(Int, n), zeros(Int, n), zeros(Int, n))
 
 """
     settled(ch, idx, i, n) -> indices
@@ -52,6 +57,7 @@ Vector `i` (of length `n`) open again, its chain started afresh.
 function reopen!(ch::Chains, idx, i, n)
     idx[i], ch.lo[i] = n, 1
     ch.dens[i], ch.above[i], ch.below[i], ch.need[i] = 1, false, false, 0
+    ch.ntop[i], ch.nbot[i], ch.failbot[i] = 0, 0, 0
 end
 
 """
@@ -303,9 +309,11 @@ function crt_and_ratrec!(
         if top
             ch.above[i] = r[2]
             idx[i] = j - 1
+            ch.ntop[i] += 1
         else
             ch.below[i] = r[2]
             ch.lo[i] = j + 1
+            ch.nbot[i] += 1
         end
         if !isopen(i)
             idx[i] = 0
@@ -313,12 +321,14 @@ function crt_and_ratrec!(
         end
     end
     topnb(i, j) = j < length(table_qq[i]) ? j + 1 : 0
-    # from the bottom, one by one, while it settles
+    # from the bottom, one by one, while it settles; where the top has given more, the bottom is
+    # tried again only once the modulus has grown by a quarter since its last failure
     function bottom!(i)
+        ch.ntop[i] > ch.nbot[i] && 4 * Mbits < 5 * ch.failbot[i] && return
         while isopen(i)
             j = ch.lo[i]
             r = try1(i, j, ch.dens[i], j > 1 ? j - 1 : 0, ch.below[i])
-            r === nothing && return
+            r === nothing && (ch.failbot[i] = Mbits; return)
             settled!(i, j, r, false)
         end
     end
