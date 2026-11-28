@@ -23,8 +23,8 @@
 #   3. Reduced Groebner basis of each kept ideal, a small ideal in the parameters
 #      (learn, trace 2).
 #   4. For further primes: apply trace 1, keep, apply trace 2. The coefficients of
-#      the kept part only are lifted to QQ by RationalReconstruction (CRT, MQRR),
-#      each new coefficient and the settled ones confirmed by a witness prime.
+#      the kept part only are lifted to QQ by RationalReconstruction.lift
+#      (CRT, MQRR), each prime the witness of the ones before it.
 #
 # Only the documented low-level interface of Groebner.jl is used (exponent vectors
 # and coefficients modulo p): groebner_learn, groebner_apply!, Groebner.PolyRing.
@@ -122,29 +122,6 @@ end
 
 is_unit_ideal(M) = any(m -> length(m) == 1 && all(iszero, m[1]), M)
 
-# Primes below 2^31, by decreasing value.
-mutable struct PrimeSequence
-    p::Int
-end
-PrimeSequence() = PrimeSequence(2^31 + 1)
-function next_prime!(s::PrimeSequence)
-    p = s.p - 2
-    while !Nemo.is_prime(p)
-        p -= 2
-    end
-    s.p = p
-end
-
-# One prime for which the coefficients of the system are invertible.
-function next_good_prime!(s::PrimeSequence, S)
-    while true
-        p = next_prime!(s)
-        r = residues(S, p)
-        r === nothing || return p, r
-    end
-end
-
-# Sizes of batches accepted by groebner_apply!.
 const BATCH_SIZES = (1, 2, 4, 8, 16, 32, 64, 128)
 
 # Applies trace 1 modulo the primes of `batch` (pairs (p, residues)), together when
@@ -178,88 +155,80 @@ After the first prime, trace 1 is replayed for `batch` primes at a time (one of
 $(BATCH_SIZES)); `batch = 1` replays one prime after the other. Within a batch the
 primes are used one by one, and the lifting stops as soon as one confirms the result.
 """
+struct NotZeroDim <: Exception end
+
 function lift_kept_part(S::HomogenizedBlockSystem, mode; zerodim_check = false, batch = 4, verbose = false, maxprimes = 2000)
     batch in BATCH_SIZES || throw(ArgumentError("batch must be one of $(BATCH_SIZES)"))
-    primes = PrimeSequence()
-    p, res = next_good_prime!(primes, S)
-    tr1, gbm, gbc = groebner_learn(block_ring(S, p), S.exps, res; homogenize = :no)
-    if zerodim_check && !zerodim_from_basis(S, gbm)
-        # A negative answer is confirmed with a second prime. If the second prime
-        # disagrees, the first one was unlucky and the second one is used instead.
-        p, res = next_good_prime!(primes, S)
+    # A negative answer to the zero-dimensionality is confirmed with a second prime; if the
+    # second prime disagrees, the first one was unlucky and the second one is used instead.
+    negative = Ref(0)
+    function learn(p)
+        res = residues(S, p)
+        res === nothing && return nothing
         tr1, gbm, gbc = groebner_learn(block_ring(S, p), S.exps, res; homogenize = :no)
-        zerodim_from_basis(S, gbm) || return false, nothing
-    end
-    K = kept_part(mode, S, gbm, gbc)
-    ideals = Vector{Any}(undef, length(K))
-    todo = Int[]
-    for k in eachindex(K)
-        if isempty(K[k][1])
-            ideals[k] = (Vector{Vector{Int}}[], Vector{Rational{BigInt}}[])
-        elseif is_unit_ideal(K[k][1])
-            ideals[k] = :unit
-        else
-            push!(todo, k)
+        if zerodim_check && !zerodim_from_basis(S, gbm)
+            (negative[] += 1) >= 2 && throw(NotZeroDim())
+            return nothing
         end
-    end
-    isempty(todo) && return true, ideals
-    # trace 2: reduced basis of each kept ideal
-    tr2, sup, imgs = Dict{Int, Any}(), Dict{Int, Any}(), Dict{Int, Vector{Any}}()
-    for k in todo
-        tr2[k], sup[k], c = groebner_learn(param_ring(S, p), K[k][1], [UInt64.(x) for x in K[k][2]])
-        imgs[k] = Any[c]
-    end
-    # the images modulo the primes `used`; each new prime is the witness of a reconstruction
-    # modulo the previous ones, then joins them
-    used = UInt64[p]
-    qq = Dict(k => [Vector{Rational{BigInt}}(undef, length(v)) for v in imgs[k][1]] for k in todo)
-    zz = Dict(k => [[BigInt() for _ in v] for v in imgs[k][1]] for k in todo)
-    idx = Dict(k => [length(v) for v in imgs[k][1]] for k in todo)
-    ch = Dict(k => RationalReconstruction.Chains(length(imgs[k][1])) for k in todo)
-    nprimes = 1
-    while nprimes < maxprimes
-        primes_batch = [next_good_prime!(primes, S) for _ in 1:batch]
-        nprimes += batch
-        good = Tuple{UInt64, Dict{Int, Any}}[]
-        for (p, c1) in apply_trace1(tr1, S, primes_batch)
-            Kp = kept_part(mode, S, gbm, c1)
-            cur = Dict{Int, Any}()
-            for k in todo
-                ok, c2 = groebner_apply!(tr2[k], param_ring(S, p), K[k][1], [UInt64.(x) for x in Kp[k][2]])
-                ok || break
-                cur[k] = c2
+        K = kept_part(mode, S, gbm, gbc)
+        ideals = Vector{Any}(undef, length(K))
+        todo = Int[]
+        for k in eachindex(K)
+            if isempty(K[k][1])
+                ideals[k] = (Vector{Vector{Int}}[], Vector{Rational{BigInt}}[])
+            elseif is_unit_ideal(K[k][1])
+                ideals[k] = :unit
+            else
+                push!(todo, k)
             end
-            length(cur) == length(todo) || continue
-            push!(good, (UInt64(p), cur))
         end
-        for (p, w) in good
-            done = true
-            for k in todo
-                reopen!(qq[k], idx[k], ch[k], w[k], p)
-                done &= RationalReconstruction.crt_and_ratrec!(qq[k], zz[k], imgs[k], used, idx[k], ch[k],
-                            (i, j, c) -> RationalReconstruction.fits(c, w[k][i][j], p))
-            end
-            if done
-                verbose && println("lifted with $(length(used)) primes, checked with one more ($nprimes primes computed)")
-                for k in todo
-                    ideals[k] = (sup[k], qq[k])
-                end
-                return true, ideals
-            end
-            push!(used, p)
-            foreach(k -> push!(imgs[k], w[k]), todo)
+        # trace 2: reduced basis of each kept ideal; the image is their coefficients, one ideal
+        # after the other
+        tr2, sup, vals = Dict{Int, Any}(), Dict{Int, Any}(), Vector{Vector{UInt64}}()
+        for k in todo
+            tr2[k], sup[k], c = groebner_learn(param_ring(S, p), K[k][1], [UInt64.(x) for x in K[k][2]])
+            append!(vals, c)
         end
+        trace = (tr1 = tr1, gbm = gbm, K = K, todo = todo, tr2 = tr2, sup = sup, ideals = ideals)
+        (trace, (map(length, vals), vals))
     end
-    error("the multi-modular lifting did not converge with $maxprimes primes")
-end
-
-# A polynomial whose settled coefficients disagree with the witness p is reopened.
-function reopen!(qq, idx, ch, w, p)
-    for i in eachindex(qq)
-        n = length(qq[i])
-        all(j -> RationalReconstruction.fits(qq[i][j], w[i][j], p), RationalReconstruction.settled(ch, idx, i, n)) ||
-            RationalReconstruction.reopen!(ch, idx, i, n)
+    function image(T, p, c1)
+        Kp = kept_part(mode, S, T.gbm, c1)
+        vals = Vector{Vector{UInt64}}()
+        for k in T.todo
+            ok, c2 = groebner_apply!(T.tr2[k], param_ring(S, p), T.K[k][1], [UInt64.(x) for x in Kp[k][2]])
+            ok || return nothing
+            append!(vals, c2)
+        end
+        (map(length, vals), vals)
     end
+    # a block of primes through trace 1 at once when all of them suit the system
+    function apply(T, ps)
+        res = [residues(S, p) for p in ps]
+        out = Vector{Any}(nothing, length(ps))
+        good = findall(!isnothing, res)
+        for (p, c1) in apply_trace1(T.tr1, S, [(Int(ps[k]), res[k]) for k in good])
+            out[findfirst(==(p), ps)] = image(T, p, c1)
+        end
+        out
+    end
+    R = try
+        RationalReconstruction.lift(learn, apply; bits = 31, block = batch, turn = n -> batch, each = true,
+                          recheck = true, maxlearn = 1000, maxprimes = maxprimes)
+    catch e
+        e isa NotZeroDim || rethrow()
+        return false, nothing
+    end
+    R === nothing && error("no prime suits the system")
+    T = R.trace
+    verbose && !isempty(T.todo) && println("lifted with $(length(R.primes)) primes")
+    off = 0
+    for k in T.todo
+        n = length(T.sup[k])
+        T.ideals[k] = (T.sup[k], R.qq[off+1:off+n])
+        off += n
+    end
+    true, T.ideals
 end
 
 # Polynomials of `R` in the variables `params` from exponent vectors in `params`.
